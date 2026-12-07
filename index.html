@@ -18,10 +18,12 @@
     #status.erro { border-color: #ff5252; color: #ff5252; background: #2a1212; }
     .viewport {
       position: relative; width: 100%; max-width: 520px; border-radius: 14px;
-      overflow: hidden; background: #000; border: 2px solid #2c2c2c;
+      overflow: hidden; background: #000; border: 2px solid #2c2c2c; min-height: 200px;
     }
-    video { display: none; }
-    canvas { width: 100%; height: auto; display: block; }
+    /* O <video> é composto pela GPU: zero custo de JS para exibir a câmera. */
+    video { width: 100%; height: auto; display: block; }
+    /* Canvas apenas para o overlay (contorno do cartão e bolhas). */
+    canvas#overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
     #resultado {
       width: 100%; max-width: 520px; margin-top: 12px; padding: 14px;
       border-radius: 12px; background: #1c1c1c; border: 1px solid #333; display: none;
@@ -56,7 +58,7 @@
 
   <div class="viewport">
     <video id="video" playsinline autoplay muted></video>
-    <canvas id="canvas"></canvas>
+    <canvas id="overlay"></canvas>
   </div>
 
   <div id="resultado">
@@ -69,169 +71,87 @@
     <button onclick="reiniciarLeitura()">Ler Próximo Cartão</button>
   </div>
 
-  <script>
-    const video = document.getElementById('video');
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    const statusEl = document.getElementById('status');
-    const tituloEl = document.getElementById('titulo');
-    const resultadoEl = document.getElementById('resultado');
+  <!--
+    ================= NÚCLEO OMR (roda em Web Worker) =================
+    Todo o processamento pesado (QR, binarização, âncoras, homografia, bolhas)
+    fica aqui. O mesmo código é usado no Worker e, se o Worker não estiver
+    disponível, no thread principal (fallback). Não usar crases neste bloco.
+  -->
+  <script id="omr-core" type="text/plain">
+    let CFG = null, CARTAO = null, PONTOS = null;
 
-    // ---------- Gabaritos dos 4 modelos ----------
-    const GABARITOS = {
-      "TIPO_A": {
-        "1": "D",
-        "4": "A"
-      },
-      "TIPO_B": {
-        "1": "B",
-        "4": "E"
-      },
-      "TIPO_C": {
-        "1": "E",
-        "4": "C"
-      },
-      "TIPO_D": {
-        "1": "A",
-        "4": "B"
-      }
-    };
+    // Buffers alocados UMA vez e reutilizados a cada quadro (sem GC no loop).
+    let bufW = 0, bufH = 0;
+    let gray = null, integ = null, bin = null, vis = null, stack = null;
+    let histRing = null, histOut = null, ringN = null, outN = null;
+    const histGlob = new Uint32Array(256);
 
-    // Pontuacao padrao conforme metadados do LaTeX (pode ser atualizada pelo campo PTS do QR Code)
-    let idProva = 'ESTAT-AD2-P2-EC';
-    let PTS = { 1: 2.0, 4: 2.0 };
+    // Orientação do cartão (vinda do QR) em cache: evita rodar jsQR em todo quadro.
+    let orient = null, orientT = 0, contQR = 0;
 
-    // Geometria exata do cartao em cm (centros das ancoras: SE(-0.15, 5.55), SD(12.65, 5.55), IE(-0.15, -0.35), ID(12.65, -0.35))
-    const CARTAO = { W: 12.8, H: 5.9, x0: -0.15, y0: 5.55 };
-
-    const CFG = {
-      questoes:  [1, 4],
-      questoesY: [2.5, 1.3],
-      opcoesX:   [4.8, 6.3, 7.8, 9.3, 10.8],
-      letras:    ['A', 'B', 'C', 'D', 'E'],
-      modeloY:   3.4,
-      modelosX:  [4.8, 6.3, 7.8, 9.3],
-      modelos:   ['TIPO_A', 'TIPO_B', 'TIPO_C', 'TIPO_D'],
-      raioBolha: 0.26,   // cm
-      escala: 60,        // px por cm na imagem retificada
-      limiarPreench: 0.5,
-      estaveis: 3        // leituras iguais seguidas antes de travar o resultado
-    };
-
-    function somaPts() {
-      return Math.round(CFG.questoes.reduce((a, q) => a + (PTS[q] || 0), 0) * 100) / 100;
+    function init(cfg, cartao) {
+      CFG = cfg; CARTAO = cartao;
+      // Centros das bolhas (em cm no sistema do cartão): modelos primeiro, depois questões.
+      PONTOS = [];
+      CFG.modelosX.forEach(mx => PONTOS.push({ x: mx - CARTAO.x0, y: CARTAO.y0 - CFG.modeloY }));
+      CFG.questoesY.forEach(qy => CFG.opcoesX.forEach(ox => PONTOS.push({ x: ox - CARTAO.x0, y: CARTAO.y0 - qy })));
     }
 
-    function formatarPts(v) {
-      return (Math.round(v * 100) / 100).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+    function garantirBuffers(w, h) {
+      if (w === bufW && h === bufH) return;
+      bufW = w; bufH = h;
+      const n = w * h;
+      gray = new Uint8Array(n);
+      bin = new Uint8Array(n);
+      vis = new Uint8Array(n);
+      stack = new Int32Array(n);
+      integ = new Uint32Array((w + 1) * (h + 1)); // linha/coluna 0 permanecem zeradas
     }
 
-    // Le ID-PROVA e PTS do QR Code (se presente), mantendo GABARITOS fixo para os 4 modelos
-    function atualizarMetadadosQR(texto) {
-      try {
-        const campos = {};
-        texto.split(';').forEach(parte => {
-          const i = parte.indexOf(':');
-          if (i > 0) campos[parte.slice(0, i).trim().toUpperCase()] = parte.slice(i + 1).trim();
-        });
-        if (campos['ID-PROVA']) {
-          idProva = campos['ID-PROVA'];
-          tituloEl.textContent = `Leitor Óptico — ${idProva}`;
-        }
-        const rePts = /Q(\d+)\s*=\s*([\d]+(?:[.,]\d+)?)/gi;
-        let m;
-        while ((m = rePts.exec(campos['PTS'] || '')) !== null) {
-          const q = parseInt(m[1], 10);
-          if (CFG.questoes.includes(q)) PTS[q] = parseFloat(m[2].replace(',', '.'));
-        }
-      } catch (_) {}
+    function garantirBolhas(n) {
+      if (histRing && histRing.length === n * 256) return;
+      histRing = new Uint32Array(n * 256);
+      histOut = new Uint32Array(n * 256);
+      ringN = new Uint32Array(n);
+      outN = new Uint32Array(n);
     }
 
-    let travado = false;
-    let ultimoProc = 0;
-    let ultimaChave = null;
-    let estavel = 0;
-    let deteccao = null;
-
-    async function iniciarCamera() {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        mostrarErro('Este navegador não permite acesso à câmera (use HTTPS).');
-        return;
-      }
-      if (typeof jsQR === 'undefined') {
-        mostrarErro('Biblioteca de leitura de QR não carregou. Verifique a conexão.');
-        return;
-      }
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false
-        });
-        video.srcObject = stream;
-        await new Promise(r => { video.onloadedmetadata = r; });
-        await video.play();
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        statusEl.textContent = 'Aponte a câmera para o cartão';
-        requestAnimationFrame(loop);
-      } catch (e) {
-        mostrarErro('Não foi possível acessar a câmera: ' + e.name);
-      }
-    }
-
-    function mostrarErro(msg) {
-      statusEl.className = 'erro';
-      statusEl.textContent = msg;
-    }
-
-    function loop(t) {
-      requestAnimationFrame(loop);
-      if (video.readyState < 2 || travado) return;
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      if (t - ultimoProc > 150) {
-        ultimoProc = t;
-        processarQuadro();
-      }
-      desenharDeteccao();
-    }
-
-    // ---------- Pre-processamento ----------
-
+    // ---------- Pre-processamento (binarização adaptativa p/ âncoras) ----------
     function binarizar(data, w, h) {
-      const gray = new Uint8Array(w * h);
-      for (let i = 0, p = 0; i < w * h; i++, p += 4) {
+      const n = w * h;
+      for (let i = 0, p = 0; i < n; i++, p += 4) {
         gray[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
       }
       const W1 = w + 1;
-      const integ = new Float64Array(W1 * (h + 1));
       for (let y = 1; y <= h; y++) {
         let rowSum = 0;
+        const gi = (y - 1) * w, a = y * W1, b = (y - 1) * W1;
         for (let x = 1; x <= w; x++) {
-          rowSum += gray[(y - 1) * w + (x - 1)];
-          integ[y * W1 + x] = integ[(y - 1) * W1 + x] + rowSum;
+          rowSum += gray[gi + x - 1];
+          integ[a + x] = integ[b + x] + rowSum;
         }
       }
       const r = Math.max(8, Math.round(w / 16));
-      const bin = new Uint8Array(w * h);
       for (let y = 0; y < h; y++) {
         const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+        const r0 = y0 * W1, r1 = y1 * W1;
         for (let x = 0; x < w; x++) {
           const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
           const area = (x1 - x0) * (y1 - y0);
-          const soma = integ[y1 * W1 + x1] - integ[y0 * W1 + x1] - integ[y1 * W1 + x0] + integ[y0 * W1 + x0];
-          if (gray[y * w + x] < (soma / area) * 0.75) bin[y * w + x] = 1;
+          const soma = integ[r1 + x1] - integ[r0 + x1] - integ[r1 + x0] + integ[r0 + x0];
+          bin[y * w + x] = gray[y * w + x] < (soma / area) * 0.75 ? 1 : 0;
         }
       }
-      return { gray, bin };
     }
 
-    // ---------- Deteccao das ancoras ----------
-
-    function acharBlobs(bin, w, h) {
-      const vis = new Uint8Array(w * h);
-      const stack = new Int32Array(w * h);
-      const blobs = [];
-      for (let s = 0; s < w * h; s++) {
+    // ---------- Âncoras: componentes conexos -> candidatos quadrados ----------
+    function acharQuadrados(w, h) {
+      vis.fill(0);
+      const cands = [];
+      const minB = Math.max(5, Math.round(w * 0.006)); // equivale a 8px em 1280
+      const maxB = w * 0.25;
+      const total = w * h;
+      for (let s = 0; s < total; s++) {
         if (!bin[s] || vis[s]) continue;
         let sp = 0;
         stack[sp++] = s; vis[s] = 1;
@@ -247,19 +167,10 @@
           if (y > 0)     { const q = p - w; if (bin[q] && !vis[q]) { vis[q] = 1; stack[sp++] = q; } }
           if (y < h - 1) { const q = p + w; if (bin[q] && !vis[q]) { vis[q] = 1; stack[sp++] = q; } }
         }
-        blobs.push({ minX, maxX, minY, maxY, n, sx, sy });
-      }
-      return blobs;
-    }
-
-    function filtrarQuadrados(blobs, w) {
-      const cands = [];
-      for (const b of blobs) {
-        const bw = b.maxX - b.minX + 1, bh = b.maxY - b.minY + 1;
-        const ratio = bw / bh;
-        const fill = b.n / (bw * bh);
-        if (ratio > 0.7 && ratio < 1.4 && fill > 0.85 && bw >= 8 && bw <= w * 0.25) {
-          cands.push({ x: b.sx / b.n, y: b.sy / b.n, area: b.n });
+        const bw = maxX - minX + 1, bh = maxY - minY + 1;
+        const ratio = bw / bh, fill = n / (bw * bh);
+        if (ratio > 0.7 && ratio < 1.4 && fill > 0.85 && bw >= minB && bw <= maxB) {
+          cands.push({ x: sx / n, y: sy / n, area: n });
         }
       }
       return cands;
@@ -296,19 +207,21 @@
       return melhor;
     }
 
-    function ordenarCantos(pts, qr) {
+    function orientDe(qr) {
+      const L = qr.location;
+      const tx = L.topRightCorner.x - L.topLeftCorner.x, ty = L.topRightCorner.y - L.topLeftCorner.y;
+      const nx = Math.hypot(tx, ty);
+      const bx = L.bottomLeftCorner.x - L.topLeftCorner.x, by = L.bottomLeftCorner.y - L.topLeftCorner.y;
+      const ny = Math.hypot(bx, by);
+      if (!nx || !ny) return null;
+      return { ex: { x: tx / nx, y: ty / nx }, ey: { x: bx / ny, y: by / ny } };
+    }
+
+    function ordenarCantos(pts, o) {
       const cx = pts.reduce((a, p) => a + p.x, 0) / 4;
       const cy = pts.reduce((a, p) => a + p.y, 0) / 4;
-      let ex = { x: 1, y: 0 }, ey = { x: 0, y: 1 };
-      if (qr) {
-        const L = qr.location;
-        const tx = L.topRightCorner.x - L.topLeftCorner.x, ty = L.topRightCorner.y - L.topLeftCorner.y;
-        const nx = Math.hypot(tx, ty);
-        ex = { x: tx / nx, y: ty / nx };
-        const bx = L.bottomLeftCorner.x - L.topLeftCorner.x, by = L.bottomLeftCorner.y - L.topLeftCorner.y;
-        const ny = Math.hypot(bx, by);
-        ey = { x: bx / ny, y: by / ny };
-      }
+      const ex = o ? o.ex : { x: 1, y: 0 };
+      const ey = o ? o.ey : { x: 0, y: 1 };
       const proj = pts.map(p => {
         const dx = p.x - cx, dy = p.y - cy;
         return { p, a: dx * ex.x + dy * ex.y, b: dx * ey.x + dy * ey.y };
@@ -323,7 +236,6 @@
     }
 
     // ---------- Homografia ----------
-
     function resolverLinear(A, b) {
       const n = b.length;
       const M = A.map((r, i) => [...r, b[i]]);
@@ -356,184 +268,460 @@
       return { x: (h[0] * x + h[1] * y + h[2]) / d, y: (h[3] * x + h[4] * y + h[5]) / d };
     }
 
-    function retificar(gray, w, h, H) {
-      const S = CFG.escala;
-      const RW = Math.round(CARTAO.W * S), RH = Math.round(CARTAO.H * S);
-      const out = new Uint8Array(RW * RH);
-      for (let Y = 0; Y < RH; Y++) {
-        for (let X = 0; X < RW; X++) {
-          const p = aplicarH(H, X / S, Y / S);
-          const u = Math.round(p.x), v = Math.round(p.y);
-          out[Y * RW + X] = (u >= 0 && u < w && v >= 0 && v < h) ? gray[v * w + u] : 255;
-        }
+    // ---------- Limiar de Otsu sobre um histograma de 256 bins ----------
+    function otsu(hist) {
+      let total = 0, sumAll = 0;
+      for (let i = 0; i < 256; i++) { total += hist[i]; sumAll += i * hist[i]; }
+      if (total < 50) return null;
+      let wB = 0, sumB = 0, melhor = -1, ink = 0, paper = 255;
+      for (let t = 0; t < 256; t++) {
+        wB += hist[t];
+        if (wB === 0) continue;
+        const wF = total - wB;
+        if (wF === 0) break;
+        sumB += t * hist[t];
+        const mB = sumB / wB, mF = (sumAll - sumB) / wF;
+        const v = wB * wF * (mB - mF) * (mB - mF);
+        if (v > melhor) { melhor = v; ink = mB; paper = mF; }
       }
-      return { out, RW, RH };
+      return { ink, paper };
     }
 
-    function percentil(arr, p) {
-      const hist = new Uint32Array(256);
-      for (let i = 0; i < arr.length; i++) hist[arr[i]]++;
-      const alvo = arr.length * p;
-      let acc = 0;
-      for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= alvo) return i; }
-      return 255;
-    }
+    // ---------- Leitura das bolhas (direto na imagem, sem retificar o cartão inteiro) ----------
+    // Para cada bolha amostra: (1) anel interno (marcação) e (2) anel externo (papel local).
+    // O papel local (percentil 75) acompanha sombras; o limiar de tinta vem do Otsu
+    // do conjunto de ROIs, relativo ao papel local de cada bolha.
+    function medirBolhas(w, h, H) {
+      const n = PONTOS.length;
+      garantirBolhas(n);
+      histRing.fill(0); histOut.fill(0); ringN.fill(0); outN.fill(0); histGlob.fill(0);
 
-    // ---------- Leitura do modelo e das bolhas ----------
-
-    function medirPreenchimento(rect, cxCm, cyCm, paper) {
-      const S = CFG.escala;
-      const cx = cxCm * S, cy = cyCm * S;
+      const S = CFG.escala, invS = 1 / S;
       const rb = CFG.raioBolha * S;
-      const rin = rb * 0.35, rout = rb * 0.8;
-      let tot = 0, esc = 0;
-      const R = Math.ceil(rout);
-      for (let dy = -R; dy <= R; dy++) {
-        for (let dx = -R; dx <= R; dx++) {
-          const d = Math.hypot(dx, dy);
-          if (d < rin || d > rout) continue;
-          const x = Math.round(cx + dx), y = Math.round(cy + dy);
-          if (x < 0 || x >= rect.RW || y < 0 || y >= rect.RH) continue;
-          tot++;
-          if (rect.out[y * rect.RW + x] < paper * 0.6) esc++;
+      const rin = rb * 0.35, rout = rb * 0.8;   // anel de marcação (igual ao original)
+      const oin = rb * 1.5, oout = rb * 2.4;    // anel de papel (fora do contorno da bolha)
+      const R = Math.ceil(oout);
+
+      for (let i = 0; i < n; i++) {
+        const cx = PONTOS[i].x, cy = PONTOS[i].y, base = i * 256;
+        for (let dy = -R; dy <= R; dy++) {
+          for (let dx = -R; dx <= R; dx++) {
+            const d = Math.sqrt(dx * dx + dy * dy);
+            let anel;
+            if (d >= rin && d <= rout) anel = 1;
+            else if (d >= oin && d <= oout) anel = 2;
+            else continue;
+            const X = cx + dx * invS, Y = cy + dy * invS;
+            const den = H[6] * X + H[7] * Y + 1;
+            const u = Math.round((H[0] * X + H[1] * Y + H[2]) / den);
+            const v = Math.round((H[3] * X + H[4] * Y + H[5]) / den);
+            if (u < 0 || u >= w || v < 0 || v >= h) continue;
+            const val = gray[v * w + u];
+            if (anel === 1) { histRing[base + val]++; ringN[i]++; }
+            else { histOut[base + val]++; outN[i]++; }
+            histGlob[val]++;
+          }
         }
       }
-      return tot > 0 ? esc / tot : 0;
-    }
 
-    function lerModelo(rect, paper, H) {
-      const cyCm = CARTAO.y0 - CFG.modeloY;
-      const marks = CFG.modelosX.map((mx, j) => {
-        const cxCm = mx - CARTAO.x0;
-        const f = medirPreenchimento(rect, cxCm, cyCm, paper);
-        const pImg = aplicarH(H, cxCm, cyCm);
-        return { tipo: CFG.modelos[j], f, cheia: f >= CFG.limiarPreench, px: pImg.x, py: pImg.y };
-      });
-      const cheias = marks.filter(m => m.cheia);
-      const tipo = cheias.length === 0 ? null : cheias.length === 1 ? cheias[0].tipo : '*';
-      return { tipo, marks };
-    }
-
-    function lerRespostas(rect, paper, H) {
-      return CFG.questoesY.map((qy, i) => {
-        const cyCm = CARTAO.y0 - qy;
-        const marks = CFG.opcoesX.map((ox, j) => {
-          const cxCm = ox - CARTAO.x0;
-          const f = medirPreenchimento(rect, cxCm, cyCm, paper);
-          const pImg = aplicarH(H, cxCm, cyCm);
-          return { letra: CFG.letras[j], f, cheia: f >= CFG.limiarPreench, px: pImg.x, py: pImg.y };
-        });
-        const cheias = marks.filter(m => m.cheia);
-        const marcada = cheias.length === 0 ? '-' : cheias.length === 1 ? cheias[0].letra : '*';
-        return { q: CFG.questoes[i], marcada, marks };
-      });
-    }
-
-    // ---------- Processamento principal ----------
-
-    function processarQuadro() {
-      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const { data, width: w, height: h } = img;
-
-      const qr = jsQR(data, w, h, { inversionAttempts: 'dontInvert' });
-      if (qr) atualizarMetadadosQR(qr.data);
-
-      const { gray, bin } = binarizar(data, w, h);
-      const cands = filtrarQuadrados(acharBlobs(bin, w, h), w);
-      const quad = escolherQuatro(cands);
-
-      if (!quad) {
-        deteccao = null;
-        estavel = 0;
-        ultimaChave = null;
-        statusEl.className = '';
-        statusEl.textContent = `Procurando o cartão... (âncoras: ${Math.min(cands.length, 4)}/4)`;
-        return;
+      const o = otsu(histGlob);
+      const paperG = o ? o.paper : 255;
+      let ratio = 0.6;
+      if (o && (o.paper - o.ink) > 0.35 * o.paper) {
+        ratio = Math.min(0.75, Math.max(0.5, ((o.ink + o.paper) / 2) / o.paper));
       }
 
-      const cantos = ordenarCantos(quad, qr);
+      const f = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const base = i * 256;
+        let P = paperG;
+        if (outN[i] >= 20) {
+          const alvo = outN[i] * 0.75;
+          let acc = 0;
+          for (let k = 0; k < 256; k++) { acc += histOut[base + k]; if (acc >= alvo) { P = k; break; } }
+        }
+        const lim = Math.min(256, Math.ceil(P * ratio));
+        let esc = 0;
+        for (let k = 0; k < lim; k++) esc += histRing[base + k];
+        f[i] = ringN[i] > 0 ? esc / ringN[i] : 0;
+      }
+      return { f, paperG };
+    }
+
+    // ---------- Quadro completo ----------
+    function processar(msg) {
+      const w = msg.w, h = msg.h;
+      const data = new Uint8ClampedArray(msg.buf);
+      garantirBuffers(w, h);
+      const res = { w, h, ancoras: 0, cantos: null, qrTexto: null, luzBaixa: false };
+
+      // jsQR é caro: roda em ciclos alternados; orientação fica em cache por 1,5 s.
+      contQR++;
+      if (!orient || contQR % 2 === 1) {
+        const qr = jsQR(data, w, h, { inversionAttempts: 'dontInvert' });
+        if (qr) {
+          const o = orientDe(qr);
+          if (o) { orient = o; orientT = msg.t; }
+          res.qrTexto = qr.data;
+        }
+      }
+      if (orient && msg.t - orientT > 1500) orient = null;
+
+      binarizar(data, w, h);
+      const cands = acharQuadrados(w, h);
+      res.ancoras = Math.min(cands.length, 4);
+      const quad = escolherQuatro(cands);
+      if (!quad) return res;
+
+      const cantos = ordenarCantos(quad, orient);
       const H = homografia(
         [{ x: 0, y: 0 }, { x: CARTAO.W, y: 0 }, { x: CARTAO.W, y: CARTAO.H }, { x: 0, y: CARTAO.H }],
         [cantos.TL, cantos.TR, cantos.BR, cantos.BL]
       );
-      if (!H) { estavel = 0; return; }
+      if (!H) return res;
+      res.cantos = [
+        { x: cantos.TL.x, y: cantos.TL.y }, { x: cantos.TR.x, y: cantos.TR.y },
+        { x: cantos.BR.x, y: cantos.BR.y }, { x: cantos.BL.x, y: cantos.BL.y }
+      ];
 
-      const rect = retificar(gray, w, h, H);
-      const paper = percentil(rect.out, 0.8);
-      const modeloInfo = lerModelo(rect, paper, H);
-      const respostas = lerRespostas(rect, paper, H);
+      const { f, paperG } = medirBolhas(w, h, H);
+      if (paperG < 40) { res.luzBaixa = true; return res; }
 
-      deteccao = {
-        cantos: [cantos.TL, cantos.TR, cantos.BR, cantos.BL],
-        bolhasModelo: modeloInfo.marks,
-        bolhas: respostas.flatMap(r => r.marks)
-      };
+      const nM = CFG.modelosX.length, nO = CFG.opcoesX.length;
+      const pos = i => aplicarH(H, PONTOS[i].x, PONTOS[i].y);
 
-      if (!modeloInfo.tipo) {
-        estavel = 0;
-        ultimaChave = null;
+      const marksModelo = CFG.modelosX.map((_, j) => {
+        const p = pos(j);
+        return { tipo: CFG.modelos[j], cheia: f[j] >= CFG.limiarPreench, px: p.x, py: p.y };
+      });
+      const cheiasM = marksModelo.filter(m => m.cheia);
+      res.tipo = cheiasM.length === 0 ? null : cheiasM.length === 1 ? cheiasM[0].tipo : '*';
+      res.bolhasModelo = marksModelo.map(m => ({ cheia: m.cheia, px: m.px, py: m.py }));
+
+      res.bolhas = [];
+      res.respostas = CFG.questoesY.map((_, i) => {
+        const marks = CFG.opcoesX.map((_, j) => {
+          const idx = nM + i * nO + j, p = pos(idx);
+          return { letra: CFG.letras[j], cheia: f[idx] >= CFG.limiarPreench, px: p.x, py: p.y };
+        });
+        marks.forEach(m => res.bolhas.push({ cheia: m.cheia, px: m.px, py: m.py }));
+        const cheias = marks.filter(m => m.cheia);
+        const marcada = cheias.length === 0 ? '-' : cheias.length === 1 ? cheias[0].letra : '*';
+        return { q: CFG.questoes[i], marcada };
+      });
+      return res;
+    }
+  </script>
+
+  <script>
+    const JSQR_URL = 'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js';
+
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const octx = overlay.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const tituloEl = document.getElementById('titulo');
+    const resultadoEl = document.getElementById('resultado');
+
+    // ---------- Gabaritos dos 4 modelos (INALTERADO) ----------
+    const GABARITOS = {
+      "TIPO_A": { "1": "D", "4": "A" },
+      "TIPO_B": { "1": "B", "4": "E" },
+      "TIPO_C": { "1": "E", "4": "C" },
+      "TIPO_D": { "1": "A", "4": "B" }
+    };
+
+    // Pontuacao padrao conforme metadados do LaTeX (pode ser atualizada pelo campo PTS do QR Code)
+    let idProva = 'ESTAT-AD2-P2-EC';
+    let PTS = { 1: 2.0, 4: 2.0 };
+
+    // Geometria exata do cartao em cm (INALTERADO)
+    const CARTAO = { W: 12.8, H: 5.9, x0: -0.15, y0: 5.55 };
+
+    const CFG = {
+      questoes:  [1, 4],
+      questoesY: [2.5, 1.3],
+      opcoesX:   [4.8, 6.3, 7.8, 9.3, 10.8],
+      letras:    ['A', 'B', 'C', 'D', 'E'],
+      modeloY:   3.4,
+      modelosX:  [4.8, 6.3, 7.8, 9.3],
+      modelos:   ['TIPO_A', 'TIPO_B', 'TIPO_C', 'TIPO_D'],
+      raioBolha: 0.26,   // cm
+      escala: 45,        // amostras por cm ao varrer as bolhas
+      limiarPreench: 0.5,
+      estaveis: 3        // leituras iguais seguidas antes de travar o resultado
+    };
+
+    // ---------- Parâmetros de desempenho ----------
+    const INTERVALO_MS = 120;      // intervalo mínimo entre quadros enviados ao processamento
+    let PROC_W = 960;              // largura de processamento (640 no fallback sem Worker)
+    const DESLOC_MAX = 0.03;       // movimento máximo dos cantos (fração da largura) p/ contar leitura
+
+    function somaPts() {
+      return Math.round(CFG.questoes.reduce((a, q) => a + (PTS[q] || 0), 0) * 100) / 100;
+    }
+
+    function formatarPts(v) {
+      return (Math.round(v * 100) / 100).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+    }
+
+    // Le ID-PROVA e PTS do QR Code (se presente), mantendo GABARITOS fixo para os 4 modelos
+    function atualizarMetadadosQR(texto) {
+      try {
+        const campos = {};
+        texto.split(';').forEach(parte => {
+          const i = parte.indexOf(':');
+          if (i > 0) campos[parte.slice(0, i).trim().toUpperCase()] = parte.slice(i + 1).trim();
+        });
+        if (campos['ID-PROVA']) {
+          idProva = campos['ID-PROVA'];
+          tituloEl.textContent = `Leitor Óptico — ${idProva}`;
+        }
+        const rePts = /Q(\d+)\s*=\s*([\d]+(?:[.,]\d+)?)/gi;
+        let m;
+        while ((m = rePts.exec(campos['PTS'] || '')) !== null) {
+          const q = parseInt(m[1], 10);
+          if (CFG.questoes.includes(q)) PTS[q] = parseFloat(m[2].replace(',', '.'));
+        }
+      } catch (_) {}
+    }
+
+    // ---------- Estado ----------
+    let travado = false;
+    let ocupado = false;            // há um quadro em processamento (evita fila de trabalho)
+    let ultimaCaptura = 0;
+    let ultimaChave = null;
+    let estavel = 0;
+    let ultimoQR = null;
+    let prevCantos = null;
+    let deteccao = null;            // último resultado p/ overlay
+    let overlayDirty = false;
+    let worker = null, core = null;
+    let pw = 0, ph = 0;
+
+    // Canvas pequeno e reutilizado: reduz o frame antes do getImageData (4x menos pixels que 1280x720).
+    const procCanvas = document.createElement('canvas');
+    const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+
+    // ---------- Núcleo: Web Worker com fallback no thread principal ----------
+    function iniciarNucleo() {
+      const src = document.getElementById('omr-core').textContent;
+      try {
+        const codigo =
+          `importScripts('${JSQR_URL}');\n${src}\n` +
+          `self.onmessage = function (e) {\n` +
+          `  const m = e.data;\n` +
+          `  if (m.init) { init(m.cfg, m.cartao); return; }\n` +
+          `  try { self.postMessage(processar(m)); }\n` +
+          `  catch (err) { self.postMessage({ erro: String(err), ancoras: 0, cantos: null }); }\n` +
+          `};`;
+        const url = URL.createObjectURL(new Blob([codigo], { type: 'text/javascript' }));
+        worker = new Worker(url);
+        worker.onmessage = e => aoResultado(e.data);
+        worker.onerror = () => { worker = null; iniciarFallback(src); };
+        worker.postMessage({ init: true, cfg: CFG, cartao: CARTAO });
+      } catch (_) {
+        worker = null;
+        iniciarFallback(src);
+      }
+    }
+
+    function iniciarFallback(src) {
+      if (core) return;
+      core = new Function(src + '\nreturn { init, processar };')();
+      core.init(CFG, CARTAO);
+      PROC_W = 640;               // sem Worker, processa menos pixels
+      ocupado = false;
+      if (video.videoWidth) configurarTamanhos();
+    }
+
+    function configurarTamanhos() {
+      pw = Math.min(video.videoWidth, PROC_W);
+      ph = Math.round(pw * video.videoHeight / video.videoWidth);
+      procCanvas.width = pw; procCanvas.height = ph;
+      overlay.width = pw; overlay.height = ph;   // overlay em coordenadas do quadro processado
+    }
+
+    async function iniciarCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        mostrarErro('Este navegador não permite acesso à câmera (use HTTPS).');
+        return;
+      }
+      if (typeof jsQR === 'undefined') {
+        mostrarErro('Biblioteca de leitura de QR não carregou. Verifique a conexão.');
+        return;
+      }
+      iniciarNucleo();
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        if (!video.videoWidth) await new Promise(r => video.addEventListener('loadedmetadata', r, { once: true }));
+        configurarTamanhos();
+        statusEl.textContent = 'Aponte a câmera para o cartão';
+        requestAnimationFrame(loop);
+      } catch (e) {
+        mostrarErro('Não foi possível acessar a câmera: ' + e.name);
+      }
+    }
+
+    function mostrarErro(msg) {
+      statusEl.className = 'erro';
+      statusEl.textContent = msg;
+    }
+
+    // ---------- Loop de renderização (leve) ----------
+    // O rAF só: (1) redesenha o overlay quando há mudança e (2) dispara a captura em intervalos
+    // controlados. Nenhum processamento de imagem acontece aqui.
+    function loop(t) {
+      requestAnimationFrame(loop);
+      desenharOverlay(t);
+      if (travado || ocupado || video.readyState < 2) return;
+      if (t - ultimaCaptura < INTERVALO_MS) return;
+      ultimaCaptura = t;
+      capturar();
+    }
+
+    function capturar() {
+      procCtx.drawImage(video, 0, 0, pw, ph);
+      const img = procCtx.getImageData(0, 0, pw, ph);
+      const msg = { buf: img.data.buffer, w: pw, h: ph, t: performance.now() };
+      ocupado = true;
+      if (worker) {
+        worker.postMessage(msg, [msg.buf]);   // transferência sem cópia
+      } else if (core) {
+        setTimeout(() => {
+          try { aoResultado(core.processar(msg)); }
+          catch (err) { aoResultado({ erro: String(err), ancoras: 0, cantos: null }); }
+        }, 0);
+      } else {
+        ocupado = false;
+      }
+    }
+
+    function desenharOverlay(agora) {
+      if (deteccao && agora - deteccao.t > 600) { deteccao = null; overlayDirty = true; }
+      if (!overlayDirty) return;
+      overlayDirty = false;
+      octx.clearRect(0, 0, overlay.width, overlay.height);
+      if (!deteccao || !deteccao.cantos) return;
+
+      const esc = overlay.width / 520;
+      const c = deteccao.cantos;
+      octx.lineWidth = Math.max(2, 3 * esc);
+      octx.strokeStyle = '#00e676';
+      octx.beginPath();
+      octx.moveTo(c[0].x, c[0].y);
+      for (let i = 1; i < 4; i++) octx.lineTo(c[i].x, c[i].y);
+      octx.closePath();
+      octx.stroke();
+
+      const r = Math.max(3, 6 * esc);
+      (deteccao.bolhasModelo || []).forEach(b => {
+        octx.beginPath();
+        octx.arc(b.px, b.py, r, 0, Math.PI * 2);
+        octx.fillStyle = b.cheia ? '#ffd54f' : 'rgba(130,177,255,0.6)';
+        octx.fill();
+      });
+      (deteccao.bolhas || []).forEach(b => {
+        octx.beginPath();
+        octx.arc(b.px, b.py, r, 0, Math.PI * 2);
+        octx.fillStyle = b.cheia ? '#00e676' : 'rgba(41,121,255,0.6)';
+        octx.fill();
+      });
+    }
+
+    function resetarConsenso() {
+      estavel = 0;
+      ultimaChave = null;
+    }
+
+    function deslocamento(a, b) {
+      let m = 0;
+      for (let i = 0; i < 4; i++) m = Math.max(m, Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y));
+      return m;
+    }
+
+    // ---------- Resultado do processamento (regras de leitura/validação INALTERADAS) ----------
+    function aoResultado(res) {
+      ocupado = false;
+      if (res.erro) { console.warn('Erro no processamento:', res.erro); return; }
+      if (travado) return;
+
+      if (res.qrTexto && res.qrTexto !== ultimoQR) {
+        ultimoQR = res.qrTexto;
+        atualizarMetadadosQR(res.qrTexto);
+      }
+
+      if (!res.cantos) {
+        deteccao = null; overlayDirty = true;
+        prevCantos = null;
+        resetarConsenso();
+        statusEl.className = '';
+        statusEl.textContent = `Procurando o cartão... (âncoras: ${res.ancoras}/4)`;
+        return;
+      }
+
+      deteccao = { t: performance.now(), cantos: res.cantos, bolhasModelo: res.bolhasModelo, bolhas: res.bolhas };
+      overlayDirty = true;
+
+      if (res.luzBaixa) {
+        resetarConsenso();
+        statusEl.className = '';
+        statusEl.textContent = 'Pouca luz. Aumente a iluminação do cartão.';
+        return;
+      }
+
+      // Movimento brusco da câmera: ignora a leitura (evita falsos positivos).
+      const moveu = prevCantos && deslocamento(prevCantos, res.cantos) > res.w * DESLOC_MAX;
+      prevCantos = res.cantos;
+      if (moveu) {
+        resetarConsenso();
+        statusEl.className = '';
+        statusEl.textContent = 'Mantenha o cartão firme...';
+        return;
+      }
+
+      if (!res.tipo) {
+        resetarConsenso();
         statusEl.className = '';
         statusEl.textContent = 'Modelo da prova não identificado (A, B, C ou D).';
         return;
       }
 
-      if (modeloInfo.tipo === '*') {
-        estavel = 0;
-        ultimaChave = null;
+      if (res.tipo === '*') {
+        resetarConsenso();
         statusEl.className = '';
         statusEl.textContent = 'Mais de um modelo marcado! Corrija o cartão.';
         return;
       }
 
-      const duplas = respostas.filter(r => r.marcada === '*').map(r => r.q);
+      const duplas = res.respostas.filter(r => r.marcada === '*').map(r => r.q);
       if (duplas.length) {
-        estavel = 0;
-        ultimaChave = null;
+        resetarConsenso();
         statusEl.className = '';
         statusEl.textContent = `Dupla marcação na questão ${duplas.join(', ')}. Corrija o cartão.`;
         return;
       }
 
-      const chave = `${modeloInfo.tipo}|${respostas.map(r => r.marcada).join('')}`;
+      // Consenso: mesma leitura por N ciclos consecutivos.
+      const chave = `${res.tipo}|${res.respostas.map(r => r.marcada).join('')}`;
       if (chave === ultimaChave) estavel++;
       else { ultimaChave = chave; estavel = 1; }
 
       statusEl.className = '';
-      statusEl.textContent = `Cartão ${modeloInfo.tipo} detectado, mantenha firme... (${estavel}/${CFG.estaveis})`;
+      statusEl.textContent = `Cartão ${res.tipo} detectado, mantenha firme... (${estavel}/${CFG.estaveis})`;
 
-      if (estavel >= CFG.estaveis) exibirResultado(modeloInfo.tipo, respostas);
+      if (estavel >= CFG.estaveis) exibirResultado(res.tipo, res.respostas);
     }
 
-    function desenharDeteccao() {
-      if (!deteccao) return;
-      const c = deteccao.cantos;
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = '#00e676';
-      ctx.beginPath();
-      ctx.moveTo(c[0].x, c[0].y);
-      for (let i = 1; i < 4; i++) ctx.lineTo(c[i].x, c[i].y);
-      ctx.closePath();
-      ctx.stroke();
-
-      deteccao.bolhasModelo.forEach(b => {
-        ctx.beginPath();
-        ctx.arc(b.px, b.py, 6, 0, Math.PI * 2);
-        ctx.fillStyle = b.cheia ? '#ffd54f' : 'rgba(130,177,255,0.6)';
-        ctx.fill();
-      });
-
-      deteccao.bolhas.forEach(b => {
-        ctx.beginPath();
-        ctx.arc(b.px, b.py, 6, 0, Math.PI * 2);
-        ctx.fillStyle = b.cheia ? '#00e676' : 'rgba(41,121,255,0.6)';
-        ctx.fill();
-      });
-    }
-
-    // ---------- Resultado ----------
-
+    // ---------- Resultado (pontuação INALTERADA) ----------
     function exibirResultado(tipoProva, respostas) {
       travado = true;
+      deteccao = null; overlayDirty = true;
       statusEl.className = 'ok';
       statusEl.textContent = `Cartão lido com sucesso! (${tipoProva})`;
 
@@ -566,9 +754,9 @@
 
     function reiniciarLeitura() {
       travado = false;
-      estavel = 0;
-      ultimaChave = null;
-      deteccao = null;
+      prevCantos = null;
+      resetarConsenso();
+      deteccao = null; overlayDirty = true;
       resultadoEl.style.display = 'none';
       statusEl.className = '';
       statusEl.textContent = 'Aponte a câmera para o próximo cartão...';
